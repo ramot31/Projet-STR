@@ -19,6 +19,9 @@ Usage :  python node_b.py [--port 5002] [--c-port 5003]
 Variable d'environnement : AIRPORT_HOST (défaut 127.0.0.1), comme dans net.c.
 """
 import argparse
+from collections import OrderedDict
+from contextlib import contextmanager
+import ctypes
 import itertools
 import logging
 import os
@@ -26,12 +29,15 @@ import socket
 import socketserver
 import threading
 import time
+from pathlib import Path
 
 from predict import load_model, predict
 
 PORT_NODE_B = 5002
 PORT_NODE_C = 5003
 EV_FLIGHT_DELAY, EV_QUEUE_UPDATE, EV_RISK_RESULT = 1, 3, 6
+T3_DEADLINE_MS = 200.0
+T3_FIFO_PRIORITY = 70  # PRIO_T3 dans rt/ai_policy.h
 
 logger = logging.getLogger("airport.nodeB")
 
@@ -49,11 +55,89 @@ FLIGHTS = {
 # est remplacé par la valeur par défaut du modèle, avec un avertissement.
 CONTEXT = {}
 CONTEXT_LOCK = threading.Lock()
+SEEN_LOCK = threading.Lock()
+SEEN = OrderedDict()
+SEEN_CAPACITY = 1024
 CONTEXT_KEYS = {"security_wait_min", "buses_available", "weather", "peak_hour"}
 CONTEXT_PROTOCOL_KEYS = {"queue", "factor", "slowdown", "flight", "src_ts"}
 
 _ids = itertools.count(1)
 _C_PORT = PORT_NODE_C
+_T3_FIFO_REQUESTED = False
+_T3_C_LIBRARY = None
+
+
+class T3Result(ctypes.Structure):
+    _fields_ = [("wall_ns", ctypes.c_uint64), ("cpu_ns", ctypes.c_uint64),
+                ("sched_error", ctypes.c_int), ("callback_result", ctypes.c_int)]
+
+
+T3Callback = ctypes.CFUNCTYPE(ctypes.c_int)
+
+
+def load_c_t3():
+    path = Path(__file__).resolve().parents[1] / "bin" / "libairport_t3.so"
+    lib = ctypes.CDLL(str(path))
+    lib.airport_t3_run.argtypes = (T3Callback, ctypes.c_int, ctypes.POINTER(T3Result))
+    lib.airport_t3_run.restype = ctypes.c_int
+    return lib
+
+
+def predict_c_t3(features):
+    """Execute predict dans un pthread C ; ctypes libere le GIL pendant l'attente."""
+    result, failure = {}, []
+    @T3Callback
+    def callback():
+        try:
+            result.update(predict(features))
+            return 0
+        except Exception as exc:
+            failure.append(exc)
+            return -1
+    timing = T3Result()
+    rc = _T3_C_LIBRARY.airport_t3_run(callback, int(_T3_FIFO_REQUESTED), ctypes.byref(timing))
+    if rc:
+        raise RuntimeError(f"Creation ou jointure du thread T3 impossible : {os.strerror(rc)}")
+    if _T3_FIFO_REQUESTED:
+        if timing.sched_error:
+            logger.warning("T3 SCHED_FIFO indisponible, politique courante conservee : %s",
+                           os.strerror(timing.sched_error))
+        else:
+            logger.info("T3 ordonnancement : SCHED_FIFO priorite %d", T3_FIFO_PRIORITY)
+    if failure:
+        raise failure[0]
+    if timing.callback_result:
+        raise RuntimeError("Echec du callback T3")
+    return result["risk"], timing.wall_ns / 1_000_000, timing.cpu_ns / 1_000_000
+
+
+@contextmanager
+def t3_scheduling():
+    """Politique temporaire du thread d'inference Linux, avec repli explicite.
+
+    PID 0 cible le thread courant sous Linux. Ce reglage ne s'applique pas aux
+    eventuels threads internes des bibliotheques numeriques.
+    """
+    if not _T3_FIFO_REQUESTED:
+        yield
+        return
+    previous = None
+    try:
+        policy = os.sched_getscheduler(0)
+        params = os.sched_getparam(0)
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(T3_FIFO_PRIORITY))
+        previous = (policy, params)
+        logger.info("T3 ordonnancement : SCHED_FIFO priorite %d", T3_FIFO_PRIORITY)
+    except (AttributeError, OSError) as exc:
+        logger.warning("T3 SCHED_FIFO indisponible, politique courante conservee : %s", exc)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            try:
+                os.sched_setscheduler(0, previous[0], previous[1])
+            except OSError:
+                logger.exception("T3 : impossible de restaurer la politique precedente")
 
 
 def parse_line(line):
@@ -115,9 +199,21 @@ def on_flight_delay(fields):
     # les valeurs reçues dans le message l'emportent sur le reste
     features.update(received)
 
-    start = time.perf_counter()
-    risk = predict(features)["risk"]
-    ms = (time.perf_counter() - start) * 1000
+    if _T3_C_LIBRARY is not None:
+        risk, ms, cpu_ms = predict_c_t3(features)
+        logger.info("T3 execution : thread POSIX cree en C")
+    else:
+        with t3_scheduling():
+            start = time.perf_counter_ns()
+            cpu_start = time.thread_time_ns()
+            risk = predict(features)["risk"]
+            cpu_ms = (time.thread_time_ns() - cpu_start) / 1_000_000
+            ms = (time.perf_counter_ns() - start) / 1_000_000
+    # En mode C, la mesure inclut le passage du callback et l'attente du GIL ;
+    # elle ne comprend pas la reception ni l'envoi du message reseau.
+    logger.info("T3 calcul %s : inference=%.3f ms cpu=%.3f ms D=%.0f ms%s "
+                "(callback et attente GIL possibles, hors reception et envoi reseau)", flight, ms, cpu_ms,
+                T3_DEADLINE_MS, " CALCUL DEPASSE" if ms > T3_DEADLINE_MS else "")
 
     payload = f"flight={flight},risk={risk:.2f}"
     if "src_ts" in fields:
@@ -125,19 +221,57 @@ def on_flight_delay(fields):
     ok = send(_C_PORT, EV_RISK_RESULT, payload)
     logger.info("RISK_RESULT %s risque=%.2f (inférence %.1f ms)%s",
                 flight, risk, ms, "" if ok else " [ECHEC ENVOI]")
+    return ok
+
+
+def claim_message(key, payload):
+    """Deduplication bornee ; ne remplace pas une garantie durable."""
+    with SEEN_LOCK:
+        if key in SEEN:
+            if SEEN[key][0] != payload:
+                logger.error("Identite de message en conflit : %s", key)
+            return False
+        if len(SEEN) >= SEEN_CAPACITY:
+            completed = next((k for k, value in SEEN.items() if value[1]), None)
+            if completed is None:
+                logger.error("Cache de messages plein : message rejete")
+                return False
+            del SEEN[completed]
+        SEEN[key] = (payload, False)
+        return True
+
+
+def finish_message(key, success):
+    with SEEN_LOCK:
+        if key not in SEEN:
+            return
+        if success:
+            SEEN[key] = (SEEN[key][0], True)
+        else:
+            del SEEN[key]
 
 
 def handle_line(line):
+    key = None
     try:
-        msg_type, origin, _, fields = parse_line(line)
+        msg_type, origin, timestamp, fields = parse_line(line)
+        parts = line.rstrip("\n").split(";", 4)
+        key = (origin, int(parts[0]), timestamp)
+        if not claim_message(key, (msg_type, parts[4])):
+            return
         if msg_type == EV_FLIGHT_DELAY:
             logger.info("RECU FLIGHT_DELAY de %s : %s", origin, fields)
-            on_flight_delay(fields)
+            success = on_flight_delay(fields)
         elif msg_type == EV_QUEUE_UPDATE:
             update_context(fields)
+            success = True
         else:
             logger.debug("Message de type %s ignoré", msg_type)
+            success = True
+        finish_message(key, success)
     except Exception as exc:                      # pas de réponse -> C bascule en repli
+        if key is not None:
+            finish_message(key, False)
         logger.error("Message non traité (%s) : %r", exc, line.strip())
 
 
@@ -153,13 +287,21 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def main():
-    global _C_PORT
+    global _C_PORT, _T3_FIFO_REQUESTED, _T3_C_LIBRARY
     parser = argparse.ArgumentParser(description="Nœud B (IA)")
     parser.add_argument("--port", type=int, default=PORT_NODE_B)
     parser.add_argument("--c-port", type=int, default=PORT_NODE_C)
+    parser.add_argument("--rt-priority", action="store_true",
+                        help="tenter SCHED_FIFO 70 pendant l'inference sur Linux")
+    parser.add_argument("--c-t3", action="store_true",
+                        help="executer l'inference dans un thread POSIX cree en C")
     args = parser.parse_args()
     _C_PORT = args.c_port
+    _T3_FIFO_REQUESTED = args.rt_priority
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+    if args.c_t3:
+        _T3_C_LIBRARY = load_c_t3()
 
     load_model()                                  # échoue tout de suite si le modèle est absent
     try:                                          # échauffement : le 1er appel est plus lent

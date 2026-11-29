@@ -16,4 +16,5 @@ int      event_from_name(const char *name);                      /* -1 si inconn
 int      kv_get(const char *payload, const char *key, char *out, size_t n);
 long     kv_get_long(const char *payload, const char *key, long def);
 double   kv_get_double(const char *payload, const char *key, double def);
+uint64_t kv_get_u64(const char *payload, const char *key, uint64_t def);
 #endif

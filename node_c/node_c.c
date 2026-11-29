@@ -18,6 +18,12 @@
 #include "fallback.h"
 #include "net.h"
 #include "types.h"
+#ifdef AIRPORT_RT
+#include "rt_task.h"
+#include "rt_time.h"
+#include "ai_policy.h"
+static rt_task_t g_t4_rt;
+#endif
 
 #define MAXF 512
 #define T4_DEADLINE_MS 100.0
@@ -25,10 +31,13 @@ enum { ST_WAIT_RISK, ST_QUEUED, ST_DISPATCHED };
 
 typedef struct {
     char id[16]; int delay, time_left, conn;
-    int state, gate_done, order, got_delay;
+    int state, gate_done, gate_timeout_reported, order, got_delay, group_sent, rank;
     char source[10], gate[8], level_s[10];
     double risk; risk_level_t level;
     uint64_t src_ts, t_delay, t_risk, t_dispatch, t_gate, t_ack;
+#ifdef AIRPORT_RT
+    uint64_t t_risk_mono;
+#endif
 } fl_t;
 
 /* donnees de base des vols de demo : id, arrivee prevue, vol suivant (minutes depuis minuit), correspondances */
@@ -66,12 +75,12 @@ static fl_t *find_or_create(const char *id) { /* g_mu verrouille */
 }
 
 static void on_msg(const message_t *m, void *arg) {
-    (void)arg; char id[16];
+    (void)arg; char id[16]; message_t group; int send_group = 0;
     pthread_mutex_lock(&g_mu); g_last = now_ns();
     if (kv_get(m->payload, "flight", id, sizeof id)) { pthread_mutex_unlock(&g_mu); say("RECU %s (%s)", event_name(m->type), m->payload); return; }
     fl_t *f = find_or_create(id);
     if (!f) { pthread_mutex_unlock(&g_mu); return; }
-    uint64_t src = (uint64_t)kv_get_double(m->payload, "src_ts", 0);
+    uint64_t src = kv_get_u64(m->payload, "src_ts", 0);
     if (src && !f->src_ts) f->src_ts = src;
     switch (m->type) {
     case EV_FLIGHT_DELAY: {
@@ -85,15 +94,37 @@ static void on_msg(const message_t *m, void *arg) {
         if (f->state != ST_WAIT_RISK) { say("RISK_RESULT tardif ignore pour %s (deja decide)", id); break; }
         f->risk = kv_get_double(m->payload, "risk", 0.0); f->level = risk_to_level(f->risk);
         snprintf(f->source, sizeof f->source, "IA"); f->state = ST_QUEUED; f->t_risk = now_ns();
+#ifdef AIRPORT_RT
+        f->t_risk_mono = mono_ns();
+#endif
         say("RECU RISK_RESULT %s risque=%.2f -> niveau %s", id, f->risk, lvl_name(f->level));
         pthread_cond_broadcast(&g_cv); break;
-    case EV_GATE_ASSIGNED:
-        kv_get(m->payload, "gate", f->gate, sizeof f->gate); f->t_gate = now_ns(); f->gate_done = 1;
-        say("RECU GATE_ASSIGNED %s -> porte %s", id, f->gate); pthread_cond_broadcast(&g_cv); break;
-    case EV_ACK: f->t_ack = now_ns(); say("RECU ACK %s (groupe traite)", id); break;
+    case EV_GATE_ASSIGNED: {
+        char gate[8];
+        if (kv_get(m->payload, "gate", gate, sizeof gate)) break;
+        /* Une reponse NONE tardive ne doit pas annuler une attribution deja recue. */
+        if (!strcmp(gate, "NONE") && f->gate[0] && strcmp(f->gate, "NONE")) break;
+        snprintf(f->gate, sizeof f->gate, "%s", gate); f->t_gate = now_ns(); f->gate_done = 1;
+        say("RECU GATE_ASSIGNED %s -> porte %s", id, f->gate);
+        if (strcmp(gate, "NONE") && !f->group_sent) {
+            f->group_sent = 1;
+            msg_init(&group, EV_TRAITER_GROUPE, "NODE_C");
+            snprintf(group.payload, sizeof group.payload,
+                     "flight=%s,conn=%d,level=%s,src_ts=%llu,risk=%.3f,policy=%s,rank=%d",
+                     id, f->conn, lvl_name(f->level), (unsigned long long)(f->src_ts ? f->src_ts : f->t_delay),
+                     f->risk, g_policy_ai ? "ai" : "fixed", f->rank);
+            send_group = 1;
+        }
+        pthread_cond_broadcast(&g_cv); break; }
+    case EV_ACK: f->t_ack = now_ns(); say("RECU ACK %s (reservation bus)", id); break;
+    case EV_GROUP_ARRIVED: say("RECU GROUP_ARRIVED %s (trajet termine, notification simulee)", id); break;
     default: say("RECU %s (%s)", event_name(m->type), m->payload);
     }
     pthread_mutex_unlock(&g_mu);
+    if (send_group) {
+        int rc = net_send(PORT_NODE_P, &group);
+        say("ENVOI TRAITER_GROUPE -> P pour %s%s", id, rc ? " [ECHEC ENVOI]" : "");
+    }
 }
 
 static void *watchdog(void *arg) { /* mode degrade */
@@ -101,9 +132,17 @@ static void *watchdog(void *arg) { /* mode degrade */
     while (!g_stop) {
         usleep(10000); pthread_mutex_lock(&g_mu); uint64_t now = now_ns();
         for (int i = 0; i < g_n; i++) { fl_t *f = &g_fl[i];
+            if (f->state == ST_DISPATCHED && !f->gate_done && !f->gate_timeout_reported &&
+                now >= f->t_dispatch && (now - f->t_dispatch) / 1000000 >= 600) {
+                f->gate_timeout_reported = 1;
+                say("TIMEOUT : pas de porte recue pour %s", f->id);
+            }
             if (f->state == ST_WAIT_RISK && f->got_delay && (now - f->t_delay) / 1000000 >= (uint64_t)g_timeout_ms) {
                 f->risk = fallback_risk(f->delay, f->time_left); f->level = risk_to_level(f->risk);
                 snprintf(f->source, sizeof f->source, "REPLI"); f->state = ST_QUEUED; f->t_risk = now;
+#ifdef AIRPORT_RT
+                f->t_risk_mono = mono_ns();
+#endif
                 say("MODE DEGRADE : pas de reponse de B pour %s -> regle de repli, risque=%.2f niveau %s", f->id, f->risk, lvl_name(f->level));
                 pthread_cond_broadcast(&g_cv); } }
         pthread_mutex_unlock(&g_mu);
@@ -114,6 +153,7 @@ static void *watchdog(void *arg) { /* mode degrade */
 static int cmp_idx(const void *a, const void *b) {
     const fl_t *x = &g_fl[*(const int *)a], *y = &g_fl[*(const int *)b];
     if (g_policy_ai) { if (x->risk != y->risk) return x->risk < y->risk ? 1 : -1; }
+    if (!g_policy_ai) return x->t_delay < y->t_delay ? -1 : (x->t_delay > y->t_delay);
     return x->t_risk < y->t_risk ? -1 : (x->t_risk > y->t_risk);
 }
 
@@ -128,17 +168,32 @@ static void *decision(void *arg) {
         { char ord[256] = ""; for (int j = 0; j < k; j++) { size_t l = strlen(ord); if (l > 200) break; snprintf(ord + l, sizeof ord - l, "%s%s(%.2f)", j ? " > " : "", g_fl[idx[j]].id, g_fl[idx[j]].risk); }
           say("DECISION [%s] ordre de traitement : %s", g_policy_ai ? "priorite IA" : "priorites fixes", ord); }
         for (int j = 0; j < k; j++) {
-            fl_t *f = &g_fl[idx[j]]; f->state = ST_DISPATCHED; f->t_dispatch = now_ns(); f->order = ++g_order;
-            char id[16], pl[160]; snprintf(id, sizeof id, "%s", f->id); int conn = f->conn; double risk = f->risk;
+            fl_t *f = &g_fl[idx[j]]; f->state = ST_DISPATCHED; f->t_dispatch = now_ns(); f->order = ++g_order; f->rank = j;
+#ifdef AIRPORT_RT
+            uint64_t release_rt = f->t_risk_mono, start_rt = mono_ns(), cpu_rt = thread_cpu_ns();
+#endif
+            char id[16], pl[160]; snprintf(id, sizeof id, "%s", f->id); double risk = f->risk;
             risk_level_t lv = f->level; uint64_t src = f->src_ts ? f->src_ts : f->t_delay;
             pthread_mutex_unlock(&g_mu);
-            message_t a, p;
-            msg_init(&a, EV_RECHERCHE_PORTE, "NODE_C"); snprintf(pl, sizeof pl, "flight=%s,level=%s,risk=%.2f,src_ts=%llu", id, lvl_name(lv), risk, (unsigned long long)src); strcpy(a.payload, pl);
-            msg_init(&p, EV_TRAITER_GROUPE, "NODE_C"); snprintf(p.payload, sizeof p.payload, "flight=%s,conn=%d,level=%s,src_ts=%llu", id, conn, lvl_name(lv), (unsigned long long)src);
-            int ra = net_send(PORT_NODE_A, &a), rp = net_send(PORT_NODE_P, &p);
-            say("ENVOI RECHERCHE_PORTE -> A et TRAITER_GROUPE -> P pour %s (priorite %s)%s", id, lvl_name(lv), (ra || rp) ? " [ECHEC ENVOI]" : "");
+            message_t a;
+            msg_init(&a, EV_RECHERCHE_PORTE, "NODE_C");
+#ifdef AIRPORT_RT
+            snprintf(pl, sizeof pl, "flight=%s,level=%s,risk=%.2f,src_ts=%llu,policy=%s,rank=%d", id,
+                     lvl_name(lv), risk, (unsigned long long)src, g_policy_ai ? "ai" : "fixed", j);
+#else
+            snprintf(pl, sizeof pl, "flight=%s,level=%s,risk=%.2f,src_ts=%llu", id, lvl_name(lv), risk, (unsigned long long)src);
+#endif
+            strcpy(a.payload, pl);
+            int ra = net_send(PORT_NODE_A, &a);
+#ifdef AIRPORT_RT
+            int missed_rt = rt_task_record(&g_t4_rt, release_rt, start_rt, mono_ns(), thread_cpu_ns() - cpu_rt);
+            say("T4 RESEAU %s : R=%.2f ms (D=100 ms%s)", id,
+                (double)(mono_ns() - release_rt) / 1e6, missed_rt ? ", DEPASSEE" : "");
+#endif
+            say("ENVOI RECHERCHE_PORTE -> A pour %s (priorite %s)%s", id, lvl_name(lv), ra ? " [ECHEC ENVOI]" : "");
             pthread_mutex_lock(&g_mu);
-            while (!f->gate_done) if (wait_ms(600) == ETIMEDOUT) { say("TIMEOUT : pas de porte recue pour %s", id); break; }
+            /* La reponse de A est traitee par on_msg : ne pas bloquer T4
+             * avant l'envoi des autres demandes du meme lot. */
             g_done++;
         }
     }
@@ -153,12 +208,18 @@ static void summary(void) {
     double sum = 0; int n = 0, miss = 0;
     for (int o = 1; o <= g_order; o++) for (int i = 0; i < g_n; i++) { fl_t *f = &g_fl[i]; if (f->order != o) continue;
         uint64_t src = f->src_ts ? f->src_ts : f->t_delay;
-        double ai = (f->t_risk - src) / 1e6, t4 = (f->t_dispatch - f->t_risk) / 1e6, e2e = f->t_gate ? (f->t_gate - src) / 1e6 : -1;
+        double ai = (f->t_risk - src) / 1e6, t4 = (f->t_dispatch - f->t_risk) / 1e6;
+        double e2e = f->t_gate && strcmp(f->gate, "NONE") ? (f->t_gate - src) / 1e6 : -1;
         int ok = t4 <= T4_DEADLINE_MS; if (!ok) miss++; if (e2e >= 0) { sum += e2e; n++; }
         printf("%-3d %-9s %-6s %-6.2f %-9s %-5s %8.1f %8.1f %9.1f  %s\n", o, f->id, f->source, f->risk, lvl_name(f->level), f->gate, ai, t4, e2e, ok ? "OK" : "DEPASSE");
         if (c) fprintf(c, "%d,%s,%s,%.2f,%s,%s,%.1f,%.1f,%.1f\n", o, f->id, f->source, f->risk, lvl_name(f->level), f->gate, ai, t4, e2e); }
     printf("Vols traites : %d | temps moyen evenement -> decision finale : %.1f ms | depassements T4 : %d\n", g_order, n ? sum / n : 0.0, miss);
     if (c) { fclose(c); printf("CSV : %s\n", g_csv); }
+#ifdef AIRPORT_RT
+    rt_task_t *tasks[] = { &g_t4_rt };
+    printf("\nMesures T4 distribue (risque connu jusqu'aux envois, delais reseau inclus) :\n");
+    rt_task_print_table(stdout, tasks, 1);
+#endif
     pthread_mutex_unlock(&g_mu);
 }
 static void on_sig(int s) { (void)s; g_stop = 1; }
@@ -173,8 +234,20 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "usage: %s [--policy ai|fixed] [--timeout-ms N] [--window-ms N] [--idle-exit S] [--csv f]\n", argv[0]); return 1; }
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
+#ifdef AIRPORT_RT
+    const rt_task_def_t t4_def = { "T4", "decision distribuee", "haute", RT_SPORADIC, 0, 100, PRIO_T4, 0 };
+    rt_task_init(&g_t4_rt, &t4_def);
+    rt_sched_setup(1, -1);
+    printf("Mode T4 : %s\n", rt_sched_mode());
+#endif
     if (net_serve_start(PORT_NODE_C, on_msg, NULL)) return 1;
-    pthread_t td, tw; pthread_create(&td, NULL, decision, NULL); pthread_create(&tw, NULL, watchdog, NULL);
+    pthread_t td, tw;
+#ifdef AIRPORT_RT
+    if (rt_thread_start(&td, PRIO_T4, 0, decision, NULL)) return 1;
+#else
+    pthread_create(&td, NULL, decision, NULL);
+#endif
+    pthread_create(&tw, NULL, watchdog, NULL);
     say("Noeud C pret (port %d, politique %s, repli apres %d ms)", PORT_NODE_C, g_policy_ai ? "IA" : "fixe", g_timeout_ms);
     while (!g_stop) {
         usleep(100000);

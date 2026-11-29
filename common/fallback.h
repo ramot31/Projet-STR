@@ -10,9 +10,9 @@ static inline double fallback_risk(double delay_min, double time_left_min) {
     return r < 0.0 ? 0.0 : (r > 1.0 ? 1.0 : r);
 }
 
-/* Seuils PROVISOIRES : M5 les fixe definitivement avant le 22 nov. */
-#define RISK_T_MEDIUM 0.50
-#define RISK_T_CRITICAL 0.80
+/* Seuils de la politique M5 : faible [0, 0.35), moyen [0.35, 0.85), critique [0.85, 1]. */
+#define RISK_T_MEDIUM 0.35
+#define RISK_T_CRITICAL 0.85
 static inline risk_level_t risk_to_level(double risk) {
     return risk >= RISK_T_CRITICAL ? RISK_CRITICAL : (risk >= RISK_T_MEDIUM ? RISK_MEDIUM : RISK_LOW);
 }
