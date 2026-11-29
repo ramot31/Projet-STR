@@ -1,0 +1,12 @@
+# Les incidents au sol sont envoyes a t=0 ; les trois retards sont emis a t=1.
+# Le simulateur envoie ces evenements consecutivement sur TCP : ils partagent
+# la meme date prevue, sans garantie d'arrivee exactement simultanee.
+0 ; A ; GATE_UNAVAILABLE ; gate=G12
+0 ; P ; BUS_BREAKDOWN ; buses=4
+0 ; P ; QUEUE_UPDATE ; queue=120
+1 ; A ; FLIGHT_DELAY ; flight=TU701,delay=20
+1 ; A ; FLIGHT_DELAY ; flight=TU702,delay=5
+1 ; A ; FLIGHT_DELAY ; flight=TU703,delay=15
+# Une porte utilisee est liberee apres les premiers trajets : le vol en attente
+# doit alors etre affecte a son tour. La liberation reste un evenement explicite.
+3 ; A ; GATE_RELEASE ; gate=G15
