@@ -1,4 +1,4 @@
-/* fallback.h - Regle de repli sans IA (M1). Utilisee par le noeud C si le noeud B ne repond plus.
+/* fallcaack.h - Regle de repli sans IA (M1). Utilisee par le noeud C si le noeud B ne repond plus.
  * Depend seulement du retard et du temps restant avant le vol suivant. Volontairement simple. */
 #ifndef FALLBACK_H
 #define FALLBACK_H

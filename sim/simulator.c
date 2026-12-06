@@ -1,6 +1,6 @@
 /* simulator.c - Simulateur d'evenements parametrable (M1).
  * Usage : bin/simulator --scenario f.txt [--speed 1.0] [--set cle=val | --set VOL.cle=val] [--load K]
- *   ligne de scenario :  t_s ; noeud (A|P|C) ; TYPE ; cle=val,cle=val
+ *   ligne de scenario :  t_s ; noeud (A|B|P|C) ; TYPE ; cle=val,cle=val
  *   --set TU701.delay=25 --set queue=150   : remplace une valeur sans recompiler
  *   --load K : chaque FLIGHT_DELAY est envoye K fois (TU701, TU701x2, ...) pour les tests de surcharge */
 #define _GNU_SOURCE
@@ -60,7 +60,10 @@ static void apply_overrides(char *payload, size_t n) {
 
 static void send_event(const ev_t *e, const char *payload, double t) {
     message_t m; msg_init(&m, e->type, "SIM"); snprintf(m.payload, sizeof m.payload, "%s", payload);
-    int port = e->node == 'A' ? PORT_NODE_A : e->node == 'P' ? PORT_NODE_P : PORT_NODE_C;
+    int port = e->node == 'A' ? PORT_NODE_A
+             : e->node == 'B' ? PORT_NODE_B
+             : e->node == 'P' ? PORT_NODE_P
+             : PORT_NODE_C;
     int r = net_send(port, &m);
     printf("[t=%5.1fs] -> noeud %c  %-18s %s %s\n", t, e->node, event_name(e->type), payload, r ? "(ECHEC envoi)" : "");
     fflush(stdout);
