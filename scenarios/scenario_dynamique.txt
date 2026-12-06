@@ -1,0 +1,16 @@
+# Scenario dynamique : allocation normale suivie d'incidents inattendus
+# t_s ; noeud_cible ; type ; payload   (1 minute simulee = 1 seconde reelle)
+#
+# Phase 1 : contexte initial (heure de pointe, meteo normale) + 1er vol
+0 ; P ; QUEUE_UPDATE       ; queue=60,weather=normal,peak_hour=1
+1 ; A ; FLIGHT_DELAY       ; flight=TU703,delay=15
+
+# Phase 2 : evenements inattendus (porte G12 HS, file a 180, pluie, fin heure de pointe, panne de bus)
+3 ; A ; GATE_UNAVAILABLE   ; gate=G12
+3 ; P ; QUEUE_UPDATE       ; queue=180,weather=rain,peak_hour=0
+3 ; P ; BUS_BREAKDOWN      ; buses=4
+
+# Phase 3 : 3 vols arrivent en meme temps (TU702 faible arrive en premier, puis TU701 et TU704 critiques)
+4 ; A ; FLIGHT_DELAY       ; flight=TU702,delay=10
+4 ; A ; FLIGHT_DELAY       ; flight=TU701,delay=25
+4 ; A ; FLIGHT_DELAY       ; flight=TU704,delay=18

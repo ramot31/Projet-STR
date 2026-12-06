@@ -420,3 +420,34 @@ Documents complémentaires : [intégration distribuée et temps réel](docs/INTE
 - Utiliser une branche par partie, par exemple `m2-ia` ou `m6-network`.
 - Prévenir l’équipe avant de modifier les contrats communs dans `common/`.
 - Utiliser des messages de commit courts et explicites, par exemple `m4: ajout de la réservation de porte`.
+
+## Interface visuelle de démonstration (Tour de Contrôle)
+
+Une interface mono-page (`tests/airport_ui.py`) permet de visualiser en direct l'arrivée des vols, les incidents (porte HS, pluie, heure de pointe, file de sécurité, panne de bus), les prédictions de B, l'attribution des portes et l'allocation des bus. Elle s'appuie directement sur `tests/run_scenario_cli.py` (qui lance les vrais nœuds `A`, `B`, `C`, `P` et le simulateur, et compile automatiquement avec `make` si besoin).
+
+### Prérequis (Linux / Ubuntu WSL)
+
+1. Vérifier que les ports **5001 à 5004** (et **8765** pour l'interface) sont libres.
+2. Activer l'environnement virtuel Python contenant les dépendances de `ai/requirements.txt` (nécessaire pour que le nœud B charge `ai/model/risk_model.joblib`) :
+
+```bash
+python3 -m venv ai/.venv
+source ai/.venv/bin/activate
+python -m pip install -r ai/requirements.txt
+```
+
+### Lancement
+
+1. Tester d'abord en ligne de commande (optionnel) :
+
+```bash
+python3 tests/run_scenario_cli.py
+```
+
+2. Lancer l'interface visuelle :
+
+```bash
+python3 tests/airport_ui.py
+```
+
+3. Ouvrir **`http://127.0.0.1:8765`** dans le navigateur, choisir le scénario (ex. `Scénario dynamique (complet)`) et cliquer sur **▶ Lancer le scénario**.
