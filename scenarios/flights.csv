@@ -1,0 +1,5 @@
+# flight,scheduled_buffer_min,connecting_pax,planned_gate,connection_gate,aircraft_type
+TU701,55,35,G12,G20,medium
+TU702,60,12,G12,G20,small
+TU703,55,20,G15,G20,medium
+TU704,50,8,G18,G20,large

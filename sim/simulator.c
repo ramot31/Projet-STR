@@ -44,7 +44,15 @@ static void apply_overrides(char *payload, size_t n) {
     }
     for (int o = 0; o < novr; o++) {
         if (ovr[o].flight[0] && strcmp(ovr[o].flight, flight)) continue;
-        for (int i = 0; i < k; i++) if (!strcmp(keys[i], ovr[o].key)) snprintf(vals[i], 48, "%s", ovr[o].val);
+        int found = 0;
+        for (int i = 0; i < k; i++) if (!strcmp(keys[i], ovr[o].key)) {
+            snprintf(vals[i], 48, "%s", ovr[o].val); found = 1;
+        }
+        /* Une surcharge specifique a un vol peut ajouter une donnee du catalogue. */
+        if (!found && ovr[o].flight[0] && flight[0] && k < 10) {
+            snprintf(keys[k], 24, "%s", ovr[o].key);
+            snprintf(vals[k], 48, "%s", ovr[o].val); k++;
+        }
     }
     payload[0] = 0;
     for (int i = 0; i < k; i++) { size_t l = strlen(payload); snprintf(payload + l, n - l, "%s%s=%s", i ? "," : "", keys[i], vals[i]); }

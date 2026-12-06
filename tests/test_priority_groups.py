@@ -32,10 +32,14 @@ class PriorityGroupsTest(unittest.TestCase):
                             f"src_ts=123,risk={risk},policy=ai,rank=0\n")
                     with socket.create_connection(("127.0.0.1", 5004), timeout=2) as conn:
                         conn.sendall(line.encode())
-                for _ in range(2):
+                received = 0
+                while received < 2:
                     conn, _ = listener.accept()
                     with conn, conn.makefile("rb") as stream:
-                        self.assertIn(b"status=OK", stream.readline())
+                        line = stream.readline()
+                    if b";10;" in line:
+                        self.assertIn(b"status=OK", line)
+                        received += 1
                 proc.terminate()
                 output, _ = proc.communicate(timeout=5)
                 if "SCHED_OTHER" in output:

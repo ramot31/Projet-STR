@@ -53,6 +53,7 @@ class DistributedTest(unittest.TestCase):
         try:
             for port in (5001, 5002, 5003, 5004):
                 with socket.socket() as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     sock.bind(("127.0.0.1", port))
             if with_ai:
                 b_args = [sys.executable, "-u", str(ROOT / "ai/node_b.py")]
@@ -68,7 +69,7 @@ class DistributedTest(unittest.TestCase):
             wait_port(5004, p)
             a = start([executable("node_a")])
             wait_port(5001, a)
-            sim = subprocess.run([executable("simulator"), "--scenario", "scenarios/demo_tu701.txt"],
+            sim = subprocess.run([executable("simulator"), "--scenario", "scenarios/demo_tu701.txt", "--set", "TU701.connecting_pax=27"],
                                  cwd=ROOT, env=ENV, capture_output=True, text=True, timeout=15)
             self.assertEqual(sim.returncode, 0, sim.stdout + sim.stderr)
             self.assertNotIn("ECHEC envoi", sim.stdout)
@@ -78,6 +79,7 @@ class DistributedTest(unittest.TestCase):
                 b_output, _ = b.communicate(timeout=5)
                 self.fail(f"Aucun resultat IA. Journal de C :\n{output}\nJournal de B :\n{b_output}")
             self.assertIn("RECU FLIGHT_DELAY TU701", output)
+            self.assertIn("correspondances=27", output)
             self.assertIn("RECU GATE_ASSIGNED TU701 -> porte G15", output)
             self.assertIn("RECU ACK TU701", output)
             self.assertIn("RECU GROUP_ARRIVED TU701", output)
@@ -90,6 +92,7 @@ class DistributedTest(unittest.TestCase):
                 b.terminate()
                 b_output, _ = b.communicate(timeout=5)
                 self.assertIn("T3 calcul TU701", b_output)
+                self.assertIn("passagers=27", b_output)
                 self.assertIn("hors reception et envoi reseau", b_output)
                 if os.environ.get("AIRPORT_TEST_B_RT"):
                     self.assertTrue("T3 ordonnancement : SCHED_FIFO" in b_output or

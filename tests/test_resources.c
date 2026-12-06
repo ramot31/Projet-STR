@@ -34,6 +34,25 @@ static void test_unavailable_gate_is_never_given(void) {
     assert(gate_release("G12") == RES_INVALID);
 }
 
+static void test_nearest_gate_uses_per_flight_distances(void) {
+    char g[GATE_NAME_LEN];
+    const int distances[NB_GATES] = { 700, 400, 100 };
+    const int tie[NB_GATES] = { 100, 100, 500 };
+    const int invalid[NB_GATES] = { 100, -1, 200 };
+    resources_init();
+    assert(!strcmp(gate_name_at(0), "G12") && gate_name_at(NB_GATES) == NULL);
+    assert(gate_reserve_nearest("TU701", 0, invalid, g) == RES_INVALID);
+    assert(gates_free_count() == 3);
+    assert(gate_reserve_nearest("TU701", 0, distances, g) == RES_OK && !strcmp(g, "G18"));
+    assert(gate_set_unavailable("G15") == RES_OK);
+    assert(gate_reserve_nearest("TU702", 0, distances, g) == RES_OK && !strcmp(g, "G12"));
+    assert(gate_reserve_nearest("TU703", 0, distances, g) == RES_TIMEOUT);
+    assert(gate_release("G18") == RES_OK);
+    assert(gate_reserve_nearest("TU703", 0, distances, g) == RES_OK && !strcmp(g, "G18"));
+    resources_init();
+    assert(gate_reserve_nearest("TU704", 0, tie, g) == RES_OK && !strcmp(g, "G12"));
+}
+
 static void test_busy_gate_going_down_leaves_service_on_release(void) {
     char g[GATE_NAME_LEN];
     resources_init();
@@ -171,6 +190,7 @@ static void test_queue_is_fifo_bounded_and_wakes_consumers_on_close(void) {
 int main(void) {
     RUN(test_gates_are_given_nearest_first_then_time_out);
     RUN(test_unavailable_gate_is_never_given);
+    RUN(test_nearest_gate_uses_per_flight_distances);
     RUN(test_busy_gate_going_down_leaves_service_on_release);
     RUN(test_invalid_arguments_and_double_release_are_rejected);
     RUN(test_bus_breakdown_reduces_capacity_five_to_four);

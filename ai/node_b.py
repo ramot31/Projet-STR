@@ -41,20 +41,14 @@ T3_FIFO_PRIORITY = 70  # PRIO_T3 dans rt/ai_policy.h
 
 logger = logging.getLogger("airport.nodeB")
 
-# Données de vol connues du scénario. Marge = next - sched (tableau BASE de node_c.c).
-# aircraft_type et gate_distance_m : TU701 vient de l'énoncé (450 m) ; les autres vols sont
-# des VALEURS PROVISOIRES à confirmer avec M1 et M6.
-FLIGHTS = {
-    "TU701": dict(sched=620, next=675, connecting_pax=35, aircraft_type="medium", gate_distance_m=450),
-    "TU702": dict(sched=630, next=690, connecting_pax=12, aircraft_type="small", gate_distance_m=150),
-    "TU703": dict(sched=625, next=680, connecting_pax=20, aircraft_type="medium", gate_distance_m=300),
-    "TU704": dict(sched=635, next=685, connecting_pax=8, aircraft_type="large", gate_distance_m=400),
-}
-
 # Contexte au sol mémorisé (dernières valeurs reçues). Vide au départ : un champ jamais reçu
 # est remplacé par la valeur par défaut du modèle, avec un avertissement.
 CONTEXT = {}
 CONTEXT_LOCK = threading.Lock()
+FLIGHT_INPUTS = {}
+COMPLETED = OrderedDict()
+FLIGHT_LOCK = threading.RLock()
+CONTEXT_VERSION = 0
 SEEN_LOCK = threading.Lock()
 SEEN = OrderedDict()
 SEEN_CAPACITY = 1024
@@ -180,24 +174,28 @@ def update_context(fields):
         logger.info("Contexte mis à jour : %s", updates)
 
 
-def on_flight_delay(fields):
+def on_flight_delay(fields, context_event=None):
     flight = fields.get("flight")
     if not flight:
         raise ValueError("FLIGHT_DELAY sans clé flight")
     features = {}
-    info = FLIGHTS.get(flight, {})
-    features.update({k: v for k, v in info.items() if k not in ("sched", "next")})
-    if "sched" in info:
-        features["scheduled_buffer_min"] = info["next"] - info["sched"]
     with CONTEXT_LOCK:
         features.update(CONTEXT)
-    received = {k: v for k, v in fields.items() if k not in ("flight", "src_ts")}
+    received = {k: v for k, v in fields.items() if k not in ("flight", "src_ts", "revision", "drev")}
+    if context_event is not None:
+        # Le nouveau contexte au sol remplace les anciennes valeurs du message de vol.
+        for key in CONTEXT_KEYS:
+            if key in features:
+                received.pop(key, None)
     if "delay" in received:
         if "delay_min" in received:
             raise ValueError("FLIGHT_DELAY contient à la fois delay et delay_min")
         received["delay_min"] = received.pop("delay")
     # les valeurs reçues dans le message l'emportent sur le reste
     features.update(received)
+    logger.info("Donnees du vol %s : passagers=%s, marge=%s min, distance estimee=%s m",
+                flight, features.get("connecting_pax"), features.get("scheduled_buffer_min"),
+                features.get("gate_distance_m"))
 
     if _T3_C_LIBRARY is not None:
         risk, ms, cpu_ms = predict_c_t3(features)
@@ -216,6 +214,16 @@ def on_flight_delay(fields):
                 T3_DEADLINE_MS, " CALCUL DEPASSE" if ms > T3_DEADLINE_MS else "")
 
     payload = f"flight={flight},risk={risk:.2f}"
+    if "revision" in fields:
+        payload += f",revision={fields['revision']}"
+    if "drev" in fields:
+        payload += f",drev={fields['drev']}"
+    if context_event is not None:
+        payload += f",update=ctx,ctx={context_event}"
+    elif CONTEXT_VERSION:
+        payload += f",ctx={CONTEXT_VERSION}"
+    if "buses_available" in features:
+        payload += f",buses_available={features['buses_available']}"
     if "src_ts" in fields:
         payload += f",src_ts={fields['src_ts']}"
     ok = send(_C_PORT, EV_RISK_RESULT, payload)
@@ -252,6 +260,7 @@ def finish_message(key, success):
 
 
 def handle_line(line):
+    global CONTEXT_VERSION
     key = None
     try:
         msg_type, origin, timestamp, fields = parse_line(line)
@@ -259,15 +268,49 @@ def handle_line(line):
         key = (origin, int(parts[0]), timestamp)
         if not claim_message(key, (msg_type, parts[4])):
             return
-        if msg_type == EV_FLIGHT_DELAY:
-            logger.info("RECU FLIGHT_DELAY de %s : %s", origin, fields)
-            success = on_flight_delay(fields)
-        elif msg_type == EV_QUEUE_UPDATE:
-            update_context(fields)
-            success = True
-        else:
-            logger.debug("Message de type %s ignoré", msg_type)
-            success = True
+        with FLIGHT_LOCK:
+            if msg_type == EV_FLIGHT_DELAY:
+                logger.info("RECU FLIGHT_DELAY de %s : %s", origin, fields)
+                flight = fields.get("flight")
+                old = FLIGHT_INPUTS.get(flight)
+                revision = int(fields.get("revision", 0))
+                drev = int(fields.get("drev", 0))
+                if (flight, fields.get("src_ts")) in COMPLETED:
+                    logger.info("Vol termine ignore : %s", flight)
+                    success = True
+                elif old is not None and (revision < int(old.get("revision", 0)) or
+                                          drev < int(old.get("drev", 0))):
+                    logger.info("Donnees de vol perimees ignorees : %s revision %s", flight, revision)
+                    success = True
+                else:
+                    success = on_flight_delay(fields)
+                    if flight:
+                        FLIGHT_INPUTS[flight] = dict(fields)
+            elif msg_type == EV_QUEUE_UPDATE:
+                if timestamp <= CONTEXT_VERSION:
+                    logger.info("Contexte perime ignore : %s", timestamp)
+                else:
+                    update_context(fields)
+                    CONTEXT_VERSION = timestamp
+                    for flight, data in list(FLIGHT_INPUTS.items()):
+                        try:
+                            on_flight_delay(data, context_event=timestamp)
+                        except Exception:
+                            logger.exception("Recalcul de contexte impossible pour %s", flight)
+                success = True
+            elif msg_type == 13:  # GROUP_ARRIVED : ce vol n'a plus besoin de recalculs.
+                completed_key = (fields.get("flight"), fields.get("src_ts"))
+                if all(completed_key):
+                    COMPLETED[completed_key] = True
+                    if len(COMPLETED) > SEEN_CAPACITY:
+                        COMPLETED.popitem(last=False)
+                cached = FLIGHT_INPUTS.get(fields.get("flight"))
+                if cached and cached.get("src_ts") == fields.get("src_ts"):
+                    FLIGHT_INPUTS.pop(fields.get("flight"), None)
+                success = True
+            else:
+                logger.debug("Message de type %s ignoré", msg_type)
+                success = True
         finish_message(key, success)
     except Exception as exc:                      # pas de réponse -> C bascule en repli
         if key is not None:

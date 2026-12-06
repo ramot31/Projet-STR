@@ -75,7 +75,7 @@ def wait_for_port(port, process, service_name, timeout):
 def send_flight_delay(port, source_timestamp):
     message = (
         f"1;1;NODE_A;{source_timestamp};"
-        f"flight={FLIGHT_ID},delay=10,src_ts={source_timestamp}\n"
+        f"flight={FLIGHT_ID},delay=10,scheduled_buffer_min=55,connecting_pax=35,src_ts={source_timestamp}\n"
     )
     with socket.create_connection(("127.0.0.1", port), timeout=2.0) as conn:
         conn.sendall(message.encode("utf-8"))

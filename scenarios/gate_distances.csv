@@ -1,0 +1,4 @@
+# arrival_gate,connection_gate,distance_m (distances fictives pour la simulation)
+G12,G20,450
+G15,G20,650
+G18,G20,850

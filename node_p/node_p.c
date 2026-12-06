@@ -7,16 +7,18 @@
  * Sorties :  P --ACK flight,bus,status,wait_ms,src_ts--> C   (status = OK | NO_BUS)
  *            P --QUEUE_UPDATE queue,security_wait_min,buses_available--> B   (contexte du modele IA, cles de ai/node_b.py)
  *
- * Concurrence : les threads de connexion (un par client, voir net.c) ne font que lire le message ;
- * TRAITER_GROUPE est depose dans une file moniteur (msg_queue) consommee par un petit pool de workers.
- * Un worker reserve un bus (semaphore compteur, avec timeout), "transporte" le groupe, puis le libere.
- * Quand les 5 bus sont pris, les groupes suivants attendent : c'est la file d'attente du cahier des charges. */
+ * Concurrence : les threads reseau deposent les groupes dans un moniteur borne.
+ * Tant qu'aucun bus n'est libre, les groupes restent dans la file, reordonnables
+ * par risque en mode IA. La selection et la reservation sont faites ensemble ;
+ * un trajet commence n'est pas interrompu. Un delai d'attente expire renvoie NO_BUS. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <unistd.h>
+#include "fallback.h"
 #include "msg_queue.h"
 #include "net.h"
 #include "resources.h"
@@ -36,7 +38,7 @@ static double t2_wait;
 
 static int    g_workers = 8;
 static int    g_trip_ms = 300;
-static int    g_bus_timeout_ms = 2000;
+static int    g_bus_timeout_ms = -1;   /* attente sans limite, sauf delai explicite */
 static double g_throughput = 10.0;      /* pax/min : 120 en file -> 12 min, comme l'enonce */
 static int    g_idle_ms = 0;
 
@@ -50,7 +52,87 @@ static struct { int ok, no_bus, rejected, inflight; double wait_sum_ms, wait_max
 static uint64_t g_t0, g_last_msg;
 static volatile sig_atomic_t g_stop;
 static msg_queue_t g_q;
+static uint64_t g_queued_at[MQ_CAPACITY];
+typedef struct { char flight[16]; double risk; uint64_t version; } priority_entry_t;
+static priority_entry_t g_priorities[REQUEST_CACHE_SIZE];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_logmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_context_mu = PTHREAD_MUTEX_INITIALIZER;
+static void say(const char *fmt, ...);
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+/* g_q.mu protege la file et les priorites mises a jour. */
+static priority_entry_t *priority_for(const char *flight, int create) {
+    priority_entry_t *empty = NULL;
+    for (int i = 0; i < REQUEST_CACHE_SIZE; i++) {
+        if (!strcmp(g_priorities[i].flight, flight)) return &g_priorities[i];
+        if (!g_priorities[i].flight[0] && !empty) empty = &g_priorities[i];
+    }
+    if (create && empty) { snprintf(empty->flight, sizeof empty->flight, "%s", flight); return empty; }
+    return NULL;
+}
+static int enqueue_group(const message_t *m) {
+    struct timespec deadline; clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += PUSH_TIMEOUT_MS * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_q.mu);
+    int rc = 0;
+    while (g_q.count == MQ_CAPACITY && !g_q.closed && rc == 0)
+        rc = pthread_cond_timedwait(&g_q.not_full, &g_q.mu, &deadline);
+    if (g_q.closed || g_q.count == MQ_CAPACITY) { pthread_mutex_unlock(&g_q.mu); return -1; }
+    int pos = (g_q.head + g_q.count) % MQ_CAPACITY;
+    g_q.buf[pos] = *m; g_queued_at[pos] = monotonic_ms(); g_q.count++;
+    pthread_cond_broadcast(&g_q.not_empty); pthread_mutex_unlock(&g_q.mu); return 0;
+}
+/* Un worker ne retire un groupe qu'apres avoir obtenu un bus, afin que tous
+ * les groupes qui attendent restent reordonnables. Les ties restent FIFO. */
+static int take_group(message_t *out, int *bus, double *risk, double *wait_ms) {
+    pthread_mutex_lock(&g_q.mu);
+    for (;;) {
+        if (!g_q.count && g_q.closed) { pthread_mutex_unlock(&g_q.mu); return -1; }
+        uint64_t now = monotonic_ms(); int expired = -1, best = -1; double best_risk = -1;
+        for (int i = 0; i < g_q.count; i++) {
+            int pos = (g_q.head + i) % MQ_CAPACITY; message_t *m = &g_q.buf[pos];
+            if (g_bus_timeout_ms > 0 && now - g_queued_at[pos] >= (uint64_t)g_bus_timeout_ms) {
+                expired = i; break;
+            }
+            char flight[16] = "", policy[12] = "";
+            kv_get(m->payload, "flight", flight, sizeof flight);
+            kv_get(m->payload, "policy", policy, sizeof policy);
+            priority_entry_t *p = priority_for(flight, 0);
+            uint64_t base = kv_get_u64(m->payload, "ctx", 0);
+            double r = p && p->version > base ? p->risk : kv_get_double(m->payload, "risk", 0.0);
+            if (strcmp(policy, "ai")) r = 0.0;
+            if (best < 0 || r > best_risk) { best = i; best_risk = r; }
+        }
+        int selected = expired, reserved = 0;
+        if (selected < 0 && best >= 0 && bus_reserve(0, &reserved) == RES_OK) selected = best;
+        if (selected < 0 && g_bus_timeout_ms == 0 && best >= 0) selected = best;
+        if (selected < 0 && g_q.closed && best >= 0) selected = best;
+        if (selected >= 0) {
+            int pos = (g_q.head + selected) % MQ_CAPACITY;
+            *out = g_q.buf[pos]; *bus = reserved;
+            *wait_ms = (double)(now - g_queued_at[pos]);
+            char flight[16] = ""; kv_get(out->payload, "flight", flight, sizeof flight);
+            priority_entry_t *p = priority_for(flight, 0);
+            uint64_t base = kv_get_u64(out->payload, "ctx", 0);
+            *risk = p && p->version > base ? p->risk : kv_get_double(out->payload, "risk", 0.0);
+            say("FILE BUS : selection %s risque=%.3f %s", flight, *risk,
+                reserved ? "bus reserve" : "delai expire");
+            for (int i = selected; i + 1 < g_q.count; i++) {
+                int dst = (g_q.head + i) % MQ_CAPACITY, src = (g_q.head + i + 1) % MQ_CAPACITY;
+                g_q.buf[dst] = g_q.buf[src]; g_queued_at[dst] = g_queued_at[src];
+            }
+            g_q.count--; pthread_cond_signal(&g_q.not_full);
+            pthread_mutex_unlock(&g_q.mu); return 0;
+        }
+        struct timespec wake; clock_gettime(CLOCK_REALTIME, &wake); wake.tv_nsec += 20000000L;
+        if (wake.tv_nsec >= 1000000000L) { wake.tv_sec++; wake.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_q.not_empty, &g_q.mu, &wake);
+    }
+}
 
 /* Memoire bornee des demandes. Un ACK termine peut etre rejoue sans reserver
  * un second bus. La cle inclut l'horodatage pour distinguer les redemarrages. */
@@ -130,28 +212,34 @@ static void t2_body(void *arg) {
 #endif
 
 static void publish_context(void) {
+    pthread_mutex_lock(&g_context_mu);
     pthread_mutex_lock(&g_mu);
     int queue = g_sec.queue; double wait = security_wait_min_locked();
     pthread_mutex_unlock(&g_mu);
     message_t o; msg_init(&o, EV_QUEUE_UPDATE, "NODE_P");
     snprintf(o.payload, sizeof o.payload, "queue=%d,security_wait_min=%.1f,buses_available=%d", queue, wait, buses_free_count());
     if (net_send(PORT_NODE_B, &o)) say("B injoignable : contexte (file=%d, attente=%.1f min) non transmis", queue, wait);
+    pthread_mutex_unlock(&g_context_mu);
 }
 
-static void handle_group(const message_t *m) {
+typedef struct { message_t m; int bus; double risk, wait_ms; } group_job_t;
+static void handle_group(const group_job_t *job) {
+    const message_t *m = &job->m;
     char flight[16], level[12], status[8];
     kv_get(m->payload, "flight", flight, sizeof flight);
     if (kv_get(m->payload, "level", level, sizeof level)) snprintf(level, sizeof level, "?");
     long conn = kv_get_long(m->payload, "conn", 0);
     unsigned long long src = (unsigned long long)kv_get_u64(m->payload, "src_ts", 0);
 
-    uint64_t t0 = now_ns(); int bus = 0;
-    int rc = bus_reserve(g_bus_timeout_ms, &bus);
-    double wait_ms = (now_ns() - t0) / 1e6;
+    int bus = job->bus, rc = bus ? RES_OK : RES_TIMEOUT;
+    double wait_ms = job->wait_ms;
+    risk_level_t current_level = risk_to_level(job->risk);
+    snprintf(level, sizeof level, "%s", current_level == RISK_CRITICAL ? "CRITIQUE" :
+             current_level == RISK_MEDIUM ? "MOYEN" : "FAIBLE");
 
     snprintf(status, sizeof status, "%s", rc == RES_OK ? "OK" : "NO_BUS");
     message_t ack; msg_init(&ack, EV_ACK, "NODE_P");
-    snprintf(ack.payload, sizeof ack.payload, "flight=%s,bus=%d,status=%s,wait_ms=%.1f,src_ts=%llu", flight, bus, status, wait_ms, src);
+    snprintf(ack.payload, sizeof ack.payload, "flight=%s,bus=%d,status=%s,wait_ms=%.1f,src_ts=%llu,req=%llu", flight, bus, status, wait_ms, src, (unsigned long long)m->id);
     finish_request(m, &ack);
     net_send(PORT_NODE_C, &ack);
 
@@ -160,10 +248,15 @@ static void handle_group(const message_t *m) {
     g_stats.wait_sum_ms += wait_ms; if (wait_ms > g_stats.wait_max_ms) g_stats.wait_max_ms = wait_ms;
     pthread_mutex_unlock(&g_mu);
 
-    if (rc != RES_OK) { say("GROUPE %s (%ld correspondances, %s) : AUCUN BUS apres %.0f ms -> abandon", flight, conn, level, wait_ms); return; }
+    if (rc != RES_OK) {
+        say("GROUPE %s (%ld correspondances, %s) : AUCUN BUS apres %.0f ms -> attente d'une nouvelle decision", flight, conn, level, wait_ms);
+        publish_context(); return;
+    }
     say("GROUPE %s (%ld correspondances, %s) : bus %d obtenu apres %.1f ms d'attente (bus libres restants : %d)", flight, conn, level, bus, wait_ms, buses_free_count());
+    publish_context(); /* une reservation modifie aussi le nombre de bus libres */
     usleep((useconds_t)g_trip_ms * 1000);
     bus_release(bus);
+    pthread_mutex_lock(&g_q.mu); pthread_cond_broadcast(&g_q.not_empty); pthread_mutex_unlock(&g_q.mu);
     say("GROUPE %s : arrive, bus %d libere", flight, bus);
     /* Le projet ne dispose pas d'un service externe de notification : on
      * simule celle-ci et on signale explicitement la fin du trajet a C. */
@@ -171,20 +264,24 @@ static void handle_group(const message_t *m) {
     snprintf(arrival.payload, sizeof arrival.payload, "flight=%s,bus=%d,src_ts=%llu,notification=simulee", flight, bus, src);
     if (net_send(PORT_NODE_C, &arrival)) say("ECHEC notification simulee de %s vers C", flight);
     else say("NOTIFICATION SIMULEE : trajet termine pour %s", flight);
+    if (net_send(PORT_NODE_B, &arrival)) say("B injoignable : fin de trajet %s non transmise", flight);
+    if (net_send(PORT_NODE_A, &arrival)) say("A injoignable : fin de trajet %s non transmise", flight);
+    publish_context();
 }
 
 #ifdef AIRPORT_RT
 static void *priority_group(void *arg) {
-    handle_group((const message_t *)arg);
+    handle_group((const group_job_t *)arg);
     return NULL;
 }
 #endif
 static void *worker(void *arg) {
-    (void)arg; message_t m;
-    while (mq_pop(&g_q, &m) == 0) {
+    (void)arg; group_job_t job;
+    while (take_group(&job.m, &job.bus, &job.risk, &job.wait_ms) == 0) {
 #ifdef AIRPORT_RT
+        message_t m = job.m;
         char policy_name[12], flight[16] = "?";
-        double risk = kv_get_double(m.payload, "risk", 0.0);
+        double risk = job.risk;
         int rank = (int)kv_get_long(m.payload, "rank", 0);
         policy_t policy = !kv_get(m.payload, "policy", policy_name, sizeof policy_name) &&
                           !strcmp(policy_name, "ai") ? POLICY_AI : POLICY_FIXED;
@@ -194,15 +291,15 @@ static void *worker(void *arg) {
         kv_get(m.payload, "flight", flight, sizeof flight);
         say("TRAVAIL VOL %s : politique %s, %s %d", flight, policy == POLICY_AI ? "IA" : "fixe",
             rt_sched_fifo_active() ? "FIFO" : "nice", rt_sched_fifo_active() ? fifo_prio : nice);
-        pthread_t job;
-        if (rt_thread_start(&job, fifo_prio, nice, priority_group, &m) == 0)
-            pthread_join(job, NULL);
+        pthread_t thread;
+        if (rt_thread_start(&thread, fifo_prio, nice, priority_group, &job) == 0)
+            pthread_join(thread, NULL);
         else {
             say("Creation du thread de vol impossible : traitement par le worker");
-            handle_group(&m);
+            handle_group(&job);
         }
 #else
-        handle_group(&m);
+        handle_group(&job);
 #endif
         pthread_mutex_lock(&g_mu); g_stats.inflight--; pthread_mutex_unlock(&g_mu);
     }
@@ -243,13 +340,40 @@ static void on_msg(const message_t *m, void *arg) {
             break;
         }
         pthread_mutex_lock(&g_mu); g_stats.inflight++; pthread_mutex_unlock(&g_mu);
-        if (mq_push(&g_q, m, PUSH_TIMEOUT_MS)) {     /* echec bruyant, jamais de perte silencieuse */
+        if (enqueue_group(m)) {     /* echec bruyant, jamais de perte silencieuse */
             finish_request(m, NULL);
             pthread_mutex_lock(&g_mu); g_stats.inflight--; g_stats.rejected++; pthread_mutex_unlock(&g_mu);
             say("FILE PLEINE : TRAITER_GROUPE rejete (%s)", m->payload);
+            char flight[16] = ""; kv_get(m->payload, "flight", flight, sizeof flight);
+            message_t rejected; msg_init(&rejected, EV_ACK, "NODE_P");
+            snprintf(rejected.payload, sizeof rejected.payload, "flight=%s,status=REJECT,req=%llu",
+                     flight, (unsigned long long)m->id);
+            if (net_send(PORT_NODE_C, &rejected)) say("Echec confirmation rejet pour %s", flight);
+        } else {
+            char flight[16] = ""; kv_get(m->payload, "flight", flight, sizeof flight);
+            message_t waiting; msg_init(&waiting, EV_GROUP_WAITING, "NODE_P");
+            snprintf(waiting.payload, sizeof waiting.payload, "flight=%s,req=%llu",
+                     flight, (unsigned long long)m->id);
+            if (net_send(PORT_NODE_C, &waiting)) say("Echec confirmation d'attente pour %s", flight);
         }
         break;
     }
+    case EV_PRIORITY_UPDATE: {
+        char flight[16] = "";
+        if (kv_get(m->payload, "flight", flight, sizeof flight) || !flight[0]) break;
+        uint64_t version = kv_get_u64(m->payload, "ctx", 0);
+        double risk = kv_get_double(m->payload, "risk", -1);
+        if (!version || risk < 0.0 || risk > 1.0) break;
+        pthread_mutex_lock(&g_q.mu);
+        priority_entry_t *p = priority_for(flight, 1);
+        if (p && version > p->version) { p->version = version; p->risk = risk; }
+        pthread_cond_broadcast(&g_q.not_empty);
+        pthread_mutex_unlock(&g_q.mu);
+        if (p) say("PRIORITE ACTUALISEE %s risque=%.3f : appliquee si groupe encore en attente", flight, risk);
+        else say("PRIORITE non memorisee : capacite atteinte pour %s", flight);
+        break;
+    }
+    case EV_CONTEXT_REQUEST: publish_context(); break;
     default: say("message ignore : %s (%s)", event_name(m->type), m->payload);
     }
 }

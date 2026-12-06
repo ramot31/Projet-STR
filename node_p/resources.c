@@ -40,9 +40,7 @@ typedef struct {
 static pool_t g_gates, g_buses;
 static int    g_ready;
 
-static const struct { const char *name; int distance_m; } GATE_DEF[NB_GATES] = {
-    /* ordre = distance croissante : "premiere porte libre" = "porte la plus proche" */
-    { "G12", 400 }, { "G15", 450 }, { "G18", 500 } };
+static const char *const GATE_DEF[NB_GATES] = { "G12", "G15", "G18" };
 
 static struct timespec deadline_after_ms(int ms) {
     struct timespec t; clock_gettime(CLOCK_REALTIME, &t);   /* sem_timedwait exige CLOCK_REALTIME */
@@ -75,13 +73,18 @@ static int wait_permit(pool_t *p, int timeout_ms, const struct timespec *deadlin
     return rc == 0 ? 0 : -1;
 }
 
-static int pool_acquire(pool_t *p, int timeout_ms, const char *owner, int *idx) {
+static int pool_acquire_ranked(pool_t *p, int timeout_ms, const char *owner, int *idx,
+                               const int *distances) {
     struct timespec deadline = { 0, 0 };
     if (timeout_ms > 0) deadline = deadline_after_ms(timeout_ms);
     for (;;) {
         if (wait_permit(p, timeout_ms, &deadline)) return RES_TIMEOUT;
         pthread_mutex_lock(&p->mu);
-        for (int i = 0; i < p->n; i++) if (p->state[i] == SLOT_FREE) {
+        int best = -1;
+        for (int i = 0; i < p->n; i++) if (p->state[i] == SLOT_FREE &&
+            (best < 0 || (distances && distances[i] < distances[best]))) best = i;
+        if (best >= 0) {
+            int i = best;
             CRITICAL_WINDOW();
             p->state[i] = SLOT_BUSY;
             if (owner) snprintf(p->owner[i], OWNER_LEN, "%s", owner);
@@ -92,6 +95,10 @@ static int pool_acquire(pool_t *p, int timeout_ms, const char *owner, int *idx) 
         /* Permis orphelin : une panne a retire une unite libre pendant que ce thread attendait le mutex
          * (voir pool_fail). Ce permis payait cette unite : on l'ecarte et on reattend, delai conserve. */
     }
+}
+
+static int pool_acquire(pool_t *p, int timeout_ms, const char *owner, int *idx) {
+    return pool_acquire_ranked(p, timeout_ms, owner, idx, NULL);
 }
 
 static int pool_release(pool_t *p, int idx) {
@@ -156,7 +163,7 @@ void resources_init(void) {
 
 static int gate_index(const char *name) {
     if (!name) return -1;
-    for (int i = 0; i < NB_GATES; i++) if (!strcmp(GATE_DEF[i].name, name)) return i;
+    for (int i = 0; i < NB_GATES; i++) if (!strcmp(GATE_DEF[i], name)) return i;
     return -1;
 }
 
@@ -164,7 +171,18 @@ int gate_reserve(const char *flight, int timeout_ms, char gate_out[GATE_NAME_LEN
     int idx, rc;
     if (!flight || !gate_out) return RES_INVALID;
     rc = pool_acquire(&g_gates, timeout_ms, flight, &idx);
-    if (rc == RES_OK) snprintf(gate_out, GATE_NAME_LEN, "%s", GATE_DEF[idx].name);
+    if (rc == RES_OK) snprintf(gate_out, GATE_NAME_LEN, "%s", GATE_DEF[idx]);
+    return rc;
+}
+const char *gate_name_at(int index) {
+    return index >= 0 && index < NB_GATES ? GATE_DEF[index] : NULL;
+}
+int gate_reserve_nearest(const char *flight, int timeout_ms,
+                         const int distances[NB_GATES], char gate_out[GATE_NAME_LEN]) {
+    if (!flight || !gate_out || !distances) return RES_INVALID;
+    for (int i = 0; i < NB_GATES; i++) if (distances[i] < 0) return RES_INVALID;
+    int idx, rc = pool_acquire_ranked(&g_gates, timeout_ms, flight, &idx, distances);
+    if (rc == RES_OK) snprintf(gate_out, GATE_NAME_LEN, "%s", GATE_DEF[idx]);
     return rc;
 }
 int gate_release(const char *gate) {

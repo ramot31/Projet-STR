@@ -113,7 +113,8 @@ pas une infrastructure cloud operationnelle. La prediction reste probabiliste,
 et aucune deadline distribuee n'est garantie par TCP ou par l'IA.
 
 Les variantes A et P utilisent les calculs de priorite de M3/M5 pour les threads
-de recherche de porte et de groupe ; la file de P reste FIFO. Le chemin et la
+de recherche de porte et de groupe ; P trie les groupes en attente par risque en
+politique IA, avec FIFO en cas d'egalite. Le chemin et la
 notification sont simules, sans service reel de notification des passagers. B
 peut executer le modele dans un thread POSIX C avec `--c-t3` et demander
 SCHED_FIFO 70 avec `--rt-priority` ; il ne s'agit pas de la fonction `ai_main`

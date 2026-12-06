@@ -32,7 +32,10 @@ typedef enum {
     EV_ACK,                /* accuse de reception (P -> C, A -> C) */
     EV_HEARTBEAT,          /* tous -> C : detection de panne */
     EV_GATE_RELEASE,       /* vers A : liberation explicite d'une porte */
-    EV_GROUP_ARRIVED       /* P -> C : trajet termine, notification simulee */
+    EV_GROUP_ARRIVED,      /* P -> C : trajet termine, notification simulee */
+    EV_PRIORITY_UPDATE,    /* C -> P : risque actualise pour un groupe en attente */
+    EV_CONTEXT_REQUEST,    /* C -> P : demander le contexte courant */
+    EV_GROUP_WAITING       /* P -> C : groupe accepte dans la file */
 } event_type_t;
 
 typedef struct {
@@ -62,7 +65,7 @@ static inline int msg_parse(const char *line, message_t *m) {
     if (strcspn(p, "\r\n") >= sizeof payload) return -1;
     if (sscanf(line, "%llu;%d;%7[^;];%llu;%159[^\n]", &id, &type, origin, &ts, payload) != 5)
         return -1;
-    if (type < EV_FLIGHT_DELAY || type > EV_GROUP_ARRIVED) return -1;
+    if (type < EV_FLIGHT_DELAY || type > EV_GROUP_WAITING) return -1;
     m->id = id; m->type = (event_type_t)type; m->timestamp_ns = ts;
     strncpy(m->origin, origin, sizeof m->origin - 1); m->origin[sizeof m->origin - 1] = 0;
     strncpy(m->payload, payload, sizeof m->payload - 1); m->payload[sizeof m->payload - 1] = 0;

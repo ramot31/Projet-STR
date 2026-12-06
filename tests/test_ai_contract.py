@@ -14,20 +14,76 @@ class ModelInputContractTests(unittest.TestCase):
     def setUp(self):
         node_b.CONTEXT.clear()
         node_b.SEEN.clear()
+        node_b.FLIGHT_INPUTS.clear()
+        node_b.COMPLETED.clear()
+        node_b.CONTEXT_VERSION = 0
         self.addCleanup(node_b.CONTEXT.clear)
         self.addCleanup(node_b.SEEN.clear)
+        self.addCleanup(node_b.FLIGHT_INPUTS.clear)
+        self.addCleanup(node_b.COMPLETED.clear)
+
+    def test_new_delay_replaces_previous_and_finished_flight_stays_finished(self):
+        with patch.object(node_b, "predict", return_value={"risk": 0.7}) as inference, \
+             patch.object(node_b, "send", return_value=True) as sent:
+            base = "flight=TU701,delay=20,scheduled_buffer_min=55,src_ts=123"
+            node_b.handle_line(f"1;1;NODE_A;1;{base},revision=2\n")
+            node_b.handle_line(f"2;1;NODE_A;2;{base.replace('delay=20', 'delay=30')},drev=1,revision=2\n")
+            node_b.handle_line(f"3;1;NODE_A;3;{base},revision=2\n")
+            self.assertEqual(inference.call_count, 2)
+            self.assertEqual(inference.call_args.args[0]["delay_min"], "30")
+            self.assertIn("revision=2,drev=1", sent.call_args.args[2])
+            node_b.handle_line("4;13;NODE_P;4;flight=TU701,src_ts=123\n")
+            node_b.handle_line(f"5;1;NODE_A;5;{base},drev=2,revision=2\n")
+            self.assertEqual(inference.call_count, 2)
+
+    def test_ground_context_recalculates_active_flight_and_ignores_stale_context(self):
+        def predicted(features):
+            return {"risk": float(features.get("security_wait_min", 0)) / 100}
+        with patch.object(node_b, "predict", side_effect=predicted) as inference, \
+             patch.object(node_b, "send", return_value=True) as send:
+            node_b.handle_line("1;1;NODE_A;10;flight=TU701,delay=20,scheduled_buffer_min=55,src_ts=10\n")
+            node_b.handle_line("2;3;NODE_P;20;queue=150,security_wait_min=15,buses_available=4\n")
+            node_b.handle_line("3;3;NODE_P;19;queue=50,security_wait_min=5,buses_available=5\n")
+            self.assertEqual(inference.call_count, 2)
+            self.assertEqual(inference.call_args.args[0]["security_wait_min"], "15")
+            self.assertIn("risk=0.15,update=ctx,ctx=20,buses_available=4", send.call_args.args[2])
+            node_b.handle_line("4;13;NODE_P;30;flight=TU701,src_ts=10\n")
+            node_b.handle_line("5;3;NODE_P;40;queue=200,security_wait_min=20,buses_available=3\n")
+            self.assertEqual(inference.call_count, 2)
 
     def test_existing_protocol_delay_reaches_model(self):
         with patch.object(node_b, "predict", return_value={"risk": 0.5}) as inference, \
              patch.object(node_b, "send", return_value=True) as send:
             node_b.on_flight_delay({
-                "flight": "TU701", "delay": "10", "connecting_pax": "12", "src_ts": "123"
+                "flight": "TU701", "delay": "10", "connecting_pax": "12",
+                "scheduled_buffer_min": "55", "gate_distance_m": "450", "src_ts": "123"
             })
         features = inference.call_args.args[0]
         self.assertEqual(features["delay_min"], "10")
         self.assertEqual(features["connecting_pax"], "12")
+        self.assertEqual(features["scheduled_buffer_min"], "55")
+        self.assertEqual(features["gate_distance_m"], "450")
         self.assertNotIn("delay", features)
         self.assertEqual(send.call_args.args[2], "flight=TU701,risk=0.50,src_ts=123")
+
+    def test_no_implicit_flight_specific_demo_data(self):
+        with patch.object(node_b, "predict", return_value={"risk": 0.5}) as inference, \
+             patch.object(node_b, "send", return_value=True):
+            node_b.on_flight_delay({"flight": "TU701", "delay": "10"})
+        features = inference.call_args.args[0]
+        self.assertNotIn("connecting_pax", features)
+        self.assertNotIn("scheduled_buffer_min", features)
+        self.assertNotIn("gate_distance_m", features)
+
+    def test_updated_gate_distance_returns_revision(self):
+        with patch.object(node_b, "predict", return_value={"risk": 0.9}) as inference, \
+             patch.object(node_b, "send", return_value=True) as sent:
+            node_b.on_flight_delay({"flight": "TU701", "delay": "20", "scheduled_buffer_min": "55",
+                                    "connecting_pax": "35", "gate_distance_m": "650",
+                                    "revision": "3", "src_ts": "123"})
+        self.assertEqual(inference.call_args.args[0]["gate_distance_m"], "650")
+        self.assertNotIn("revision", inference.call_args.args[0])
+        self.assertEqual(sent.call_args.args[2], "flight=TU701,risk=0.90,revision=3,src_ts=123")
 
     def test_predict_rejects_non_model_names(self):
         for name in ("nb_connecting", "rush_hour", "time_left_min", "delay", "typo"):

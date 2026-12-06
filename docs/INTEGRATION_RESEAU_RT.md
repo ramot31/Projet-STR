@@ -102,8 +102,8 @@ la machine et ne sont pas des bornes garanties.
   de porte ; apres attribution effective, P lance un thread de groupe avec les
   priorites M3/M5. Le trajet est simule et `GROUP_ARRIVED` signale une
   notification simulee, sans SMS ni service de passagers reel. La file de P
-  reste FIFO ; les priorites OS ne garantissent pas l'ordre des reservations
-  sur plusieurs processeurs ou via le reseau.
+  choisit le risque le plus eleve en politique IA (FIFO a egalite) tant que le
+  bus n'est pas attribue. Les trajets deja lances ne sont pas preemptes.
 - L'alerte de porte indisponible est deposee dans une file dediee et traitee
   par le thread ALR, avec mesure locale depuis la reception et deadline 50 ms.
   Une porte non disponible est indiquee par `NONE` ; A la reessaie ensuite.

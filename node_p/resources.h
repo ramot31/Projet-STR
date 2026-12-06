@@ -25,9 +25,13 @@ typedef enum {
 void resources_init(void);
 
 /* --- Portes ---------------------------------------------------------------------------------- */
-/* Reserve la porte libre la plus proche de la zone de correspondance (distance_m minimale).
- * Ecrit son nom dans gate_out (GATE_NAME_LEN octets). */
+/* Reservation historique : premiere porte libre selon l'ordre interne. */
 int gate_reserve(const char *flight, int timeout_ms, char gate_out[GATE_NAME_LEN]);
+/* Classement selon les distances fournies pour chaque porte, dans l'ordre de
+ * gate_name_at(). La selection et la reservation sont atomiques. */
+const char *gate_name_at(int index);
+int gate_reserve_nearest(const char *flight, int timeout_ms,
+                         const int distances[NB_GATES], char gate_out[GATE_NAME_LEN]);
 int gate_release(const char *gate);
 /* Evenement GATE_UNAVAILABLE : la porte ne sera plus jamais attribuee. Si un vol l'occupe, il la
  * garde jusqu'a sa liberation, puis elle sort du service (la capacite baisse sans casser le semaphore). */
