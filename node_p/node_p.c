@@ -45,9 +45,13 @@ static int    g_idle_ms = 0;
 typedef struct {
     int    queue;
     double slowdown;
+    int    has_weather;
+    char   weather[24];
+    int    has_peak;
+    int    peak_hour;
 } security_t;
 
-static security_t g_sec = { 0, 1.0 };
+static security_t g_sec = { 0, 1.0, 0, "", 0, 0 };
 static struct { int ok, no_bus, rejected, inflight; double wait_sum_ms, wait_max_ms; } g_stats;
 static uint64_t g_t0, g_last_msg;
 static volatile sig_atomic_t g_stop;
@@ -215,9 +219,16 @@ static void publish_context(void) {
     pthread_mutex_lock(&g_context_mu);
     pthread_mutex_lock(&g_mu);
     int queue = g_sec.queue; double wait = security_wait_min_locked();
+    int has_w = g_sec.has_weather, has_p = g_sec.has_peak, peak = g_sec.peak_hour;
+    char weather[24]; snprintf(weather, sizeof weather, "%s", g_sec.weather);
     pthread_mutex_unlock(&g_mu);
     message_t o; msg_init(&o, EV_QUEUE_UPDATE, "NODE_P");
-    snprintf(o.payload, sizeof o.payload, "queue=%d,security_wait_min=%.1f,buses_available=%d", queue, wait, buses_free_count());
+    int n = snprintf(o.payload, sizeof o.payload, "queue=%d,security_wait_min=%.1f,buses_available=%d",
+                     queue, wait, buses_free_count());
+    if (has_w && n > 0 && (size_t)n < sizeof o.payload)
+        n += snprintf(o.payload + n, sizeof o.payload - n, ",weather=%s", weather);
+    if (has_p && n > 0 && (size_t)n < sizeof o.payload)
+        snprintf(o.payload + n, sizeof o.payload - n, ",peak_hour=%d", peak);
     if (net_send(PORT_NODE_B, &o)) say("B injoignable : contexte (file=%d, attente=%.1f min) non transmis", queue, wait);
     pthread_mutex_unlock(&g_context_mu);
 }
@@ -311,10 +322,26 @@ static void on_msg(const message_t *m, void *arg) {
     pthread_mutex_lock(&g_mu); g_last_msg = now_ns(); pthread_mutex_unlock(&g_mu);
     switch (m->type) {
     case EV_QUEUE_UPDATE: {
-        long q = kv_get_long(m->payload, "queue", -1);
-        if (q < 0) { say("QUEUE_UPDATE invalide ignore (%s)", m->payload); break; }
-        pthread_mutex_lock(&g_mu); g_sec.queue = (int)q; double w = security_wait_min_locked(); pthread_mutex_unlock(&g_mu);
-        say("FILE DE SECURITE : %ld personnes -> attente estimee %.1f min", q, w);
+        char q_s[24], w_s[24], p_s[24];
+        int has_q = !kv_get(m->payload, "queue", q_s, sizeof q_s);
+        int has_w = !kv_get(m->payload, "weather", w_s, sizeof w_s);
+        int has_p = !kv_get(m->payload, "peak_hour", p_s, sizeof p_s);
+        long q = has_q ? kv_get_long(m->payload, "queue", -1) : -1;
+        long p = has_p ? kv_get_long(m->payload, "peak_hour", -1) : -1;
+        int valid_w = has_w && (!strcmp(w_s, "normal") || !strcmp(w_s, "rain") || !strcmp(w_s, "strong_wind"));
+        int valid_p = has_p && (p == 0 || p == 1);
+        if ((has_q && q < 0) || (has_w && !valid_w) || (has_p && !valid_p) || (!has_q && !has_w && !has_p)) {
+            say("QUEUE_UPDATE invalide ignore (%s)", m->payload); break;
+        }
+        pthread_mutex_lock(&g_mu);
+        if (has_q) g_sec.queue = (int)q;
+        if (valid_w) { snprintf(g_sec.weather, sizeof g_sec.weather, "%s", w_s); g_sec.has_weather = 1; }
+        if (valid_p) { g_sec.peak_hour = (int)p; g_sec.has_peak = 1; }
+        double w = security_wait_min_locked();
+        int cur_q = g_sec.queue;
+        pthread_mutex_unlock(&g_mu);
+        if (has_q) say("FILE DE SECURITE : %d personnes -> attente estimee %.1f min", cur_q, w);
+        if (valid_w || valid_p) say("CONTEXTE SOL : meteo=%s, pointe=%s", valid_w ? w_s : "-", valid_p ? p_s : "-");
         publish_context(); break; }
     case EV_SECURITY_SLOWDOWN: {
         double f = kv_get_double(m->payload, "factor", 0.0);
